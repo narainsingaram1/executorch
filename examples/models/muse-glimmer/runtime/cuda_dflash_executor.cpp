@@ -456,7 +456,8 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       hidden_width_(hidden_width),
       selector_top_k_(selector_top_k),
       mask_(mask),
-      row_bytes_(static_cast<std::size_t>(hidden_width) * 2) {}
+      row_bytes_(static_cast<std::size_t>(hidden_width) * 2),
+      draft_outputs_(selector_top_k ? 2 : 1) {}
 
 MuseGlimmerCudaDFlashExecutor::~MuseGlimmerCudaDFlashExecutor() {
   for (const auto& item : sessions_) {
@@ -544,7 +545,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
       config.backend == "cuda" && config.use_dflash &&
           !config.model_path.empty() && config.max_sessions > 0 &&
           config.max_session_tokens >= 0 && config.max_session_tokens != 1 &&
-          config.dflash_n_draft >= 0,
+          config.dflash_n_draft >= 0 && config.dflash_tree_budget >= 0 &&
+          config.dflash_tree_budget < pairtree::kMaxRows,
       InvalidArgument,
       "Invalid CUDA DFlash configuration");
   cb::CudaExecutorConfig target_config;
@@ -637,9 +639,11 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
       InvalidProgram,
       "Invalid DFlash selector metadata or missing sampler");
   ET_ASSIGN_OR_RETURN(draft_meta, module.method_meta(df::kForward));
+  // A PairTree export adds the candidates' unary logits and logsumexp.
+  const bool tree_extras = top_k && draft_meta.num_outputs() == 3;
   ET_CHECK_OR_RETURN_ERROR(
       draft_meta.num_inputs() == (top_k ? 5 : 4) &&
-          draft_meta.num_outputs() == (top_k ? 2 : 1) &&
+          (draft_meta.num_outputs() == (top_k ? 2 : 1) || tree_extras) &&
           draft_meta.num_backends() > 0,
       InvalidProgram,
       "DFlash draft input/output count does not match its selector metadata");
@@ -685,6 +689,16 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
             dims[2] == top_k && dims[3] == top_k,
         InvalidProgram,
         "DFlash2 candidate tensor ABI mismatch");
+    if (tree_extras) {
+      ET_ASSIGN_OR_RETURN(extras, draft_meta.output_tensor_meta(2));
+      const auto sizes = extras.sizes();
+      ET_CHECK_OR_RETURN_ERROR(
+          extras.scalar_type() == aten::ScalarType::Float &&
+              sizes.size() == 3 && sizes[0] == max_owners &&
+              sizes[1] == block - 1 && sizes[2] == top_k + 1,
+          InvalidProgram,
+          "PairTree DFlash2 candidate logits ABI mismatch");
+    }
   } else {
     ET_CHECK_OR_RETURN_ERROR(
         draft_logits.scalar_type() == aten::ScalarType::Float &&
@@ -693,6 +707,40 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
                 target->vocab_size(),
         InvalidProgram,
         "DFlash draft packed tensor ABI mismatch");
+  }
+  const int tree_budget = config.dflash_tree_budget;
+  const int tree_rows =
+      std::min(pairtree::kMaxRows, target->widest_static_tokens());
+  std::size_t argmax_rows = 0;
+  if (tree_budget) {
+    ET_CHECK_OR_RETURN_ERROR(
+        tree_extras,
+        InvalidProgram,
+        "PairTree DFlash2 needs a DFlash2 program exported with --dflash2-pairtree");
+    ET_CHECK_OR_RETURN_ERROR(
+        target->cache_control().supports_tree_steps(),
+        InvalidProgram,
+        "PairTree DFlash2 needs the target's cell KV layout");
+    ET_CHECK_OR_RETURN_ERROR(
+        tree_budget + 1 <= tree_rows,
+        InvalidArgument,
+        "PairTree DFlash2 budget %d needs a %d-token target forward; the widest static forward takes %d",
+        tree_budget,
+        tree_budget + 1,
+        tree_rows);
+    ET_CHECK_OR_RETURN_ERROR(
+        names.count(cb::kArgmaxMethod),
+        InvalidProgram,
+        "PairTree DFlash2 needs the program's %s",
+        cb::kArgmaxMethod);
+    ET_ASSIGN_OR_RETURN(argmax, module.method_meta(cb::kArgmaxMethod));
+    ET_ASSIGN_OR_RETURN(argmax_logits, argmax.input_tensor_meta(0));
+    ET_CHECK_OR_RETURN_ERROR(
+        argmax_logits.sizes().size() == 2 && argmax_logits.sizes()[0] > 0,
+        InvalidProgram,
+        "Invalid %s logits",
+        cb::kArgmaxMethod);
+    argmax_rows = static_cast<std::size_t>(argmax_logits.sizes()[0]);
   }
   ET_ASSIGN_OR_RETURN(geometry, draft_geometry(module, block));
   const int temporary = max_owners * block;
@@ -756,6 +804,18 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           hidden_width,
           static_cast<int>(top_k)));
   executor->embeddings_ = std::move(embeddings);
+  executor->draft_outputs_ = draft_meta.num_outputs();
+  if (tree_budget) {
+    executor->tree_budget_ = tree_budget;
+    executor->tree_rows_ = tree_rows;
+    executor->tree_owners_ = std::min(max_owners, tree_rows / 2);
+    executor->argmax_rows_ = argmax_rows;
+    ET_LOG(
+        Info,
+        "PairTree DFlash2: up to %d nodes per session, %d verify rows per round",
+        tree_budget,
+        tree_rows);
+  }
   return MuseGlimmerBackend{std::move(executor), std::move(spec)};
 }
 
@@ -1183,7 +1243,8 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
     const std::vector<SessionId>& owners,
     const std::vector<Token>& anchors,
     int context_limit,
-    std::vector<std::vector<Token>>* proposals) {
+    std::vector<std::vector<Token>>* proposals,
+    TreeRound* tree) {
   if (owners.size() != anchors.size() || owners.empty() ||
       owners.size() > static_cast<std::size_t>(max_owners_)) {
     return DraftStatus::Failed;
@@ -1250,7 +1311,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
     inputs.emplace_back(*selector);
   }
   auto result = target_->module().execute(method, inputs);
-  if (!result.ok() || result->size() != (selector_top_k_ ? 2 : 1) ||
+  if (!result.ok() || result->size() != draft_outputs_ ||
       !result->at(0).isTensor()) {
     return DraftStatus::Failed;
   }
@@ -1288,6 +1349,48 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
       if (first.device_type() != aten::DeviceType::CUDA ||
           scores.device_type() != aten::DeviceType::CUDA) {
         return DraftStatus::Failed;
+      }
+      if (tree) {
+        if (!result->at(2).isTensor()) {
+          return DraftStatus::Failed;
+        }
+        const auto extras = result->at(2).toTensor();
+        if (!dense(extras) || extras.scalar_type() != aten::ScalarType::Float ||
+            extras.dim() != 3 || extras.size(0) != first.size(0) ||
+            extras.size(1) != steps || extras.size(2) != selector_top_k_ + 1) {
+          return DraftStatus::Failed;
+        }
+        std::vector<std::int64_t> ids(first.numel());
+        std::vector<float> table(scores.numel()), unary(extras.numel());
+        if (!copy_host(ids.data(), first, first.nbytes()) ||
+            !copy_host(table.data(), scores, scores.nbytes()) ||
+            !copy_host(unary.data(), extras, extras.nbytes())) {
+          return DraftStatus::Failed;
+        }
+        const auto k = static_cast<std::size_t>(selector_top_k_);
+        tree->trees.clear();
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+          const std::size_t row = i * steps;
+          auto nodes = pairtree::build(
+              {ids.data() + row * k,
+               table.data() + row * k * k,
+               unary.data() + row * (k + 1),
+               steps,
+               selector_top_k_},
+              tree->budgets[i]);
+          if (!nodes || nodes->empty()) {
+            // A round is verified one way: the whole round falls back to
+            // Serial DFlash2, which reports a non-finite score on its own
+            // path as it always does.
+            tree->trees.clear();
+            break;
+          }
+          tree->trees.push_back(std::move(*nodes));
+        }
+        if (!tree->trees.empty()) {
+          stats_.warmed_context_tokens += c;
+          return DraftStatus::Ok;
+        }
       }
       auto sampled =
           target_->module().execute(df::kDFlash2Sample, {first, scores});
@@ -1358,6 +1461,24 @@ MuseGlimmerCudaDFlashExecutor::speculate(
     const batching::BatchInput& batch,
     batching::BatchOutput& out,
     bool pending_decode) {
+  // PairTree verifies greedy sessions only. They draft first, in rounds of
+  // their own, and sampled sessions after them, so a batch interleaving the
+  // two still forms full rounds.
+  if (tree_budget_ > 0) {
+    const auto status = speculate_rounds(batch, out, pending_decode, true);
+    if (status != DraftStatus::Ok) {
+      return status;
+    }
+  }
+  return speculate_rounds(batch, out, pending_decode, false);
+}
+
+MuseGlimmerCudaDFlashExecutor::DraftStatus
+MuseGlimmerCudaDFlashExecutor::speculate_rounds(
+    const batching::BatchInput& batch,
+    batching::BatchOutput& out,
+    bool pending_decode,
+    bool trees) {
   std::size_t cursor = 0;
   while (cursor < batch.inputs.size()) {
     std::vector<SessionId> owners;
@@ -1375,6 +1496,11 @@ MuseGlimmerCudaDFlashExecutor::speculate(
         ++cursor;
         continue;
       }
+      if (tree_budget_ > 0 &&
+          (sessions_.at(input.sid).sampling->temperature == 0.0f) != trees) {
+        ++cursor;
+        continue;
+      }
       if (!drain(input.sid)) {
         return DraftStatus::Failed;
       }
@@ -1383,7 +1509,8 @@ MuseGlimmerCudaDFlashExecutor::speculate(
         return DraftStatus::Failed;
       }
       if (owners.size() == static_cast<std::size_t>(max_owners_) ||
-          rows > static_cast<std::size_t>(fresh_context_ - context)) {
+          rows > static_cast<std::size_t>(fresh_context_ - context) ||
+          (trees && owners.size() == static_cast<std::size_t>(tree_owners_))) {
         break;
       }
       context += static_cast<int>(rows);
@@ -1398,9 +1525,41 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       continue;
     }
     std::vector<std::vector<Token>> proposals;
-    const auto status = draft(owners, anchors, fresh_context_, &proposals);
+    std::optional<TreeRound> tree;
+    if (trees) {
+      // Each owner's tree fits its share of one forward and its context.
+      tree.emplace();
+      for (const auto owner : owners) {
+        tree->budgets.push_back(pairtree::round_budget(
+            tree_budget_,
+            tree_rows_,
+            static_cast<int>(owners.size()),
+            max_context_ - sessions_.at(owner).frontier - 1));
+      }
+    } else if (tree_budget_ > 0) {
+      stats_.tree_fallback_cycles += owners.size();
+      if (!logged_sampled_fallback_) {
+        ET_LOG(
+            Info,
+            "PairTree DFlash2 verifies greedy sessions only; sampled sessions run Serial DFlash2");
+        logged_sampled_fallback_ = true;
+      }
+    }
+    const auto status = draft(
+        owners, anchors, fresh_context_, &proposals, tree ? &*tree : nullptr);
     if (status != DraftStatus::Ok) {
       return status;
+    }
+    if (tree && !tree->trees.empty()) {
+      const auto verified =
+          verify_tree(owners, anchors, indices, tree->trees, out);
+      if (verified != DraftStatus::Ok) {
+        return verified;
+      }
+      continue;
+    }
+    if (tree) {
+      stats_.tree_fallback_cycles += owners.size();
     }
     RawStep verification;
     std::vector<std::int64_t> candidates;
@@ -1469,6 +1628,147 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       stats_.bonuses += burst.bonus;
       stats_.rejected += !burst.bonus;
     }
+  }
+  return DraftStatus::Ok;
+}
+
+MuseGlimmerCudaDFlashExecutor::DraftStatus
+MuseGlimmerCudaDFlashExecutor::verify_tree(
+    const std::vector<SessionId>& owners,
+    const std::vector<Token>& anchors,
+    const std::vector<std::size_t>& indices,
+    const std::vector<std::vector<pairtree::Node>>& trees,
+    batching::BatchOutput& out) {
+  // Each owner's anchor roots its tree; node i sits at step row base + 1 + i.
+  RawStep step;
+  std::vector<int> bases, starts;
+  for (std::size_t i = 0; i < owners.size(); ++i) {
+    const auto& state = sessions_.at(owners[i]);
+    const int base = static_cast<int>(step.tokens.size());
+    bases.push_back(base);
+    starts.push_back(state.frontier);
+    step.tokens.push_back(anchors[i]);
+    step.positions.push_back(state.frontier);
+    step.parents.push_back(-1);
+    for (const auto& node : trees[i]) {
+      step.tokens.push_back(node.token);
+      step.positions.push_back(state.frontier + node.depth);
+      step.parents.push_back(base + 1 + node.parent);
+    }
+    step.seq_ids.resize(step.tokens.size(), state.target_id);
+  }
+  const auto rows = step.tokens.size();
+  step.logit_indices.resize(rows);
+  std::iota(step.logit_indices.begin(), step.logit_indices.end(), 0);
+  if (rows > static_cast<std::size_t>(tree_rows_) ||
+      !verification_hidden_.begin(rows, row_bytes_)) {
+    return DraftStatus::Failed;
+  }
+  std::vector<std::int64_t> predictions(rows, -1);
+  ++stats_.target_verify_calls;
+  const bool ok =
+      target_->execute_raw(step, [&](const cb::RawTargetOutput& output) {
+        ++stats_.target_verify_forwards;
+        if (output.offset != 0 || output.length != static_cast<int>(rows) ||
+            output.selected_indices.size() != rows || !output.taps ||
+            output.taps->dim() != 3 ||
+            output.taps->scalar_type() != aten::ScalarType::BFloat16 ||
+            output.taps->size(2) != hidden_width_ ||
+            !verification_hidden_.capture(*output.taps, 0, rows) ||
+            output.logits.device_type() != aten::DeviceType::CUDA ||
+            output.logits.scalar_type() != aten::ScalarType::Float) {
+          return false;
+        }
+        if (verification_hidden_.on_device()) {
+          stats_.hidden_rows_d2d += rows;
+          stats_.hidden_bytes_d2d += rows * row_bytes_;
+        }
+        // sample_argmax is torch.argmax over float logits, as Serial DFlash2's
+        // dflash_verify_argmax is: a tie goes to the lowest token id.
+        const auto vocab = target_->vocab_size();
+        auto* logits = static_cast<float*>(output.logits.mutable_data_ptr());
+        for (std::size_t first = 0; first < rows; first += argmax_rows_) {
+          const auto count = std::min(argmax_rows_, rows - first);
+          auto view = make_tensor_ptr(
+              {static_cast<aten::SizesType>(count), vocab},
+              logits + first * static_cast<std::size_t>(vocab),
+              aten::ScalarType::Float,
+              aten::Device(
+                  aten::DeviceType::CUDA, output.logits.device_index()));
+          auto tokens = target_->argmax_rows(*view, count);
+          if (!tokens) {
+            return false;
+          }
+          for (std::size_t row = 0; row < count; ++row) {
+            predictions[output.selected_indices[first + row]] = (*tokens)[row];
+          }
+        }
+        return true;
+      });
+  if (!ok) {
+    return DraftStatus::Failed;
+  }
+  // Commit the anchors and accepted paths; every other branch's KV goes.
+  std::vector<pairtree::Walk> walks;
+  std::vector<std::int32_t> keep;
+  for (std::size_t i = 0; i < owners.size(); ++i) {
+    const int base = bases[i];
+    auto walk = pairtree::walk(
+        trees[i],
+        std::vector<std::int64_t>(
+            predictions.begin() + base,
+            predictions.begin() + base + 1 + trees[i].size()));
+    auto& hidden = sessions_.at(owners[i]).hidden;
+    // The path's rows are copied one by one, each possibly still queued when
+    // the next is appended, so the vector must not reallocate meanwhile.
+    hidden.reserve(hidden.size() + (walk.path.size() + 1) * row_bytes_);
+    keep.push_back(base);
+    bool copied = verification_hidden_.copy_rows(hidden, base, 1);
+    for (const int node : walk.path) {
+      keep.push_back(base + 1 + node);
+      copied =
+          copied && verification_hidden_.copy_rows(hidden, base + 1 + node, 1);
+    }
+    if (!copied) {
+      // Earlier owners' D2H copies are still queued into their hidden rows.
+      (void)verification_hidden_.fence();
+      return DraftStatus::Failed;
+    }
+    if (verification_hidden_.on_device()) {
+      stats_.hidden_rows_d2h += walk.path.size() + 1;
+      stats_.hidden_bytes_d2h += (walk.path.size() + 1) * row_bytes_;
+    }
+    walks.push_back(std::move(walk));
+  }
+  if (!verification_hidden_.fence() ||
+      !target_->cache_control().retain_tree(keep)) {
+    return DraftStatus::Failed;
+  }
+  for (std::size_t i = 0; i < owners.size(); ++i) {
+    auto& state = sessions_.at(owners[i]);
+    const auto& walk = walks[i];
+    const auto& nodes = trees[i];
+    const int committed = starts[i] + static_cast<int>(walk.path.size()) + 1;
+    if (target_->cache_control().pos(state.target_id) != committed) {
+      return DraftStatus::Failed;
+    }
+    state.frontier = committed;
+    auto& tokens = out.outputs[indices[i]]->tokens;
+    for (const int node : walk.path) {
+      tokens.push_back(static_cast<Token>(nodes[node].token));
+    }
+    tokens.push_back(static_cast<Token>(walk.token));
+    const int last = walk.path.empty() ? -1 : walk.path.back();
+    const bool leaf = std::none_of(
+        nodes.begin(), nodes.end(), [last](const pairtree::Node& node) {
+          return node.parent == last;
+        });
+    ++stats_.cycles;
+    ++stats_.tree_cycles;
+    stats_.proposed += nodes.size();
+    stats_.accepted += walk.path.size();
+    stats_.bonuses += leaf;
+    stats_.rejected += !leaf;
   }
   return DraftStatus::Ok;
 }

@@ -11,9 +11,11 @@
 
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
-GGUF with the full vocabulary and a controlled model under `controlled/`
-for testing per-owner acceptance. Use `--dflash2 controlled` to export just
-the latter fixture.
+GGUF with the full vocabulary, a controlled model under `controlled/`
+for testing per-owner acceptance, and under `pairtree/` both again with the
+PairTree DFlash2 outputs and a 32-token static target forward (the controlled
+one in `pairtree/controlled/`). Use `--dflash2 controlled` or
+`--dflash2 pairtree` to export just one of the latter fixtures.
 """
 
 import argparse
@@ -65,8 +67,12 @@ def export(output_dir: Path) -> None:
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
 
 
-def export_dflash2(output_dir: Path) -> None:
-    """Export the quantized GGUF fixture through the CUDA batching exporter."""
+def export_dflash2(output_dir: Path, pairtree: bool = False) -> None:
+    """Export the quantized GGUF fixture through the CUDA batching exporter.
+
+    With ``pairtree`` the draft also returns its candidates' unary logits, and
+    a 32-token static forward holds two sessions' trees of up to 15 nodes.
+    """
     from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
         load_dflash_gguf,
     )
@@ -96,16 +102,22 @@ def export_dflash2(output_dir: Path) -> None:
         target,
         config,
         str(output_dir),
-        max_step_tokens=32,
+        # A step must be wider than the widest static forward.
+        max_step_tokens=40 if pairtree else 32,
         max_cells=512,
-        forward_sizes=(1, 4),
+        forward_sizes=(1, 4, 32) if pairtree else (1, 4),
         dflash_draft=draft,
         max_draft_owners=2,
+        dflash_pairtree=pairtree,
     )
 
 
-def export_controlled_dflash2(output_dir: Path) -> None:
-    """Export distinct acceptance lengths for sessions anchored at tokens 7 and 8."""
+def export_controlled_dflash2(output_dir: Path, pairtree: bool = False) -> None:
+    """Export distinct acceptance lengths for sessions anchored at tokens 7 and 8.
+
+    The PairTree copy keeps every score finite: PairTree DFlash2 refuses a
+    table with a non-finite score in any row, not only in the walked ones.
+    """
     from executorch.examples.models.muse_glimmer.tests.dflash_controlled_fixture import (
         initialize_controlled_weights,
         RejectByAnchor,
@@ -150,18 +162,21 @@ def export_controlled_dflash2(output_dir: Path) -> None:
     with torch.no_grad():
         # Anchor 9 selects a non-finite predecessor row. Anchors 7 and 8 stay healthy.
         target.embed_tokens.weight[9, 2] = 2
-        draft.candidate_selector.predecessor_codebook.weight[9, 0] = float("nan")
+        if not pairtree:
+            draft.candidate_selector.predecessor_codebook.weight[9, 0] = float("nan")
     draft.candidate_selector = RejectByAnchor(draft.candidate_selector)
     output_dir.mkdir(parents=True, exist_ok=True)
     export_cuda_batching(
         target.to(torch.bfloat16),
         config,
         str(output_dir),
-        max_step_tokens=32,
+        # A step must be wider than the widest static forward.
+        max_step_tokens=40 if pairtree else 32,
         max_cells=512,
-        forward_sizes=(1, 4),
+        forward_sizes=(1, 4, 32) if pairtree else (1, 4),
         dflash_draft=draft.to(torch.bfloat16),
         max_draft_owners=2,
+        dflash_pairtree=pairtree,
     )
 
 
@@ -172,14 +187,21 @@ def main() -> None:
         "--dflash2",
         nargs="?",
         const="all",
-        choices=("all", "controlled"),
-        help="Export both DFlash2 fixtures (default for this flag), or only controlled/",
+        choices=("all", "controlled", "pairtree"),
+        help="Export every DFlash2 fixture (default for this flag), or only "
+        "controlled/ or pairtree/",
     )
     args = parser.parse_args()
     if args.dflash2:
         if args.dflash2 == "all":
             export_dflash2(args.output_dir)
-        export_controlled_dflash2(args.output_dir / "controlled")
+        if args.dflash2 in ("all", "controlled"):
+            export_controlled_dflash2(args.output_dir / "controlled")
+        if args.dflash2 in ("all", "pairtree"):
+            output_dir = args.output_dir / "pairtree"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            export_dflash2(output_dir, pairtree=True)
+            export_controlled_dflash2(output_dir / "controlled", pairtree=True)
     else:
         export(args.output_dir)
 

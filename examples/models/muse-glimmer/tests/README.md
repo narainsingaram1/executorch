@@ -67,6 +67,27 @@ emitted tokens and cache positions, then reverses the packed order for the next
 round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
 all conditional scores with eager execution across one to four sessions.
 
+The third fixture, `pairtree/`, is the quantized DFlash2 export again with the
+PairTree DFlash2 outputs (`--dflash2-pairtree`) and a 32-token static target
+forward; `pairtree/controlled/` is the controlled fixture exported the same
+way, without its NaN row. Two packed greedy sessions must decode exactly as
+Serial DFlash2 and target-only execution do at tree budgets 1, 4 and 15, and
+on the controlled fixture trees must accept the target's tokens that the draft
+ranks below its first choice, which Serial DFlash2 rejects. Hand-built trees of
+the target's own continuation, with a decoy sibling and nephew at every depth,
+must commit each session's whole path, the target's hidden rows of that path
+(compared with a linear forward) and its cells, with the argmax split over
+several calls; decoding then continues exactly. Further cases cover one
+session per round near the context limit, two sessions sharing an 8-row
+forward, and four interleaved greedy and sampled sessions, which take one tree
+round and one Serial DFlash2 round per batch. One target tree step must give
+every node the logits of its own path run alone, up to BF16 rounding, and the
+retained path must continue like the linear sequence. As a negative control,
+the cell cache's test hook lets tree nodes attend their siblings, and that
+comparison must then fail. Sampled sessions must run Serial DFlash2, and
+artifacts without the PairTree outputs, or budgets wider than the widest static
+forward, must be refused at startup.
+
 ## PairTree DFlash2 builder
 
 `dflash2_pairtree_test` checks the tree builder and greedy walk on the CPU
