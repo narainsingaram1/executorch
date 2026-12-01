@@ -496,13 +496,22 @@ class DFlashDraftModel(nn.Module):
 class DFlashPackedExportModel(nn.Module):
     """Packed export with shared weights named exactly as in target forwards."""
 
-    def __init__(self, target: nn.Module, draft: nn.Module, top_candidates=torch.topk):
+    def __init__(
+        self,
+        target: nn.Module,
+        draft: nn.Module,
+        top_candidates=torch.topk,
+        pairtree: bool = False,
+    ):
         super().__init__()
+        if pairtree and draft.candidate_selector is None:
+            raise ValueError("PairTree DFlash2 requires a DFlash2 (selector) draft")
         self.embed_tokens = target.embed_tokens
         self.lm_head = target.lm_head
         self.draft = draft
         self.activation_dtype = target.activation_dtype
         self.top_candidates = top_candidates
+        self.pairtree = pairtree
 
     def forward(
         self, draft_tokens, target_hidden, positions, kv_order, proposal_rows=None
@@ -519,6 +528,7 @@ class DFlashPackedExportModel(nn.Module):
             kv_order,
             proposal_rows,
             self.top_candidates,
+            self.pairtree,
         )
 
 
@@ -533,6 +543,7 @@ def _packed_draft_forward(
     kv_order,
     proposal_rows=None,
     top_candidates=torch.topk,
+    pairtree=False,
 ):
     # Owners and blocks are separate axes, as in the MLX packed draft ABI.
     torch._check(draft_tokens.shape[1] == draft.config.block_size)
@@ -546,11 +557,19 @@ def _packed_draft_forward(
     if draft.config.input_embedding_scale != 1.0:
         noise_embedding = noise_embedding * draft.config.input_embedding_scale
     h = draft(noise_embedding, target_hidden, positions, kv_order)
-    return _draft_output(lm_head, draft, h, draft_tokens, proposal_rows, top_candidates)
+    return _draft_output(
+        lm_head, draft, h, draft_tokens, proposal_rows, top_candidates, pairtree
+    )
 
 
 def _draft_output(
-    lm_head, draft, h, draft_tokens, proposal_rows, top_candidates=torch.topk
+    lm_head,
+    draft,
+    h,
+    draft_tokens,
+    proposal_rows,
+    top_candidates=torch.topk,
+    pairtree=False,
 ):
     if draft.candidate_selector is None:
         return lm_head(h).float()
@@ -563,9 +582,16 @@ def _draft_output(
     if softcap is not None:
         logits = torch.tanh(logits / softcap) * softcap
     unary, candidate_ids = top_candidates(logits, draft.config.selector_top_k)
-    return candidate_ids, draft.candidate_selector(
-        candidate_ids, unary, h, draft_tokens[:, 0]
+    scores = draft.candidate_selector(candidate_ids, unary, h, draft_tokens[:, 0])
+    if not pairtree:
+        return candidate_ids, scores
+    # PairTree DFlash2 weighs each step by the mass its candidates retain:
+    # [owners, proposals, K + 1] = the candidates' logits, then the
+    # full-vocabulary logsumexp.
+    extras = torch.cat(
+        (unary.float(), torch.logsumexp(logits, dim=-1, keepdim=True)), dim=-1
     )
+    return candidate_ids, scores, extras
 
 
 class MuseGlimmerWithDFlash(nn.Module):

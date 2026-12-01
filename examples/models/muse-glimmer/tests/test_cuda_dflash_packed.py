@@ -20,6 +20,7 @@ import torch
 from executorch.examples.models.muse_glimmer.export import common
 from executorch.examples.models.muse_glimmer.export.export_dflash import (
     cuda_owner_verifier_programs,
+    export_dflash,
     prepare_cuda_packed_draft,
 )
 from executorch.examples.models.muse_glimmer.export.export_solo import step_forward
@@ -295,6 +296,78 @@ class PackedDraftMathTest(unittest.TestCase):
                 self.assertEqual(scores.shape, (owners, steps, 4, 4))
             finally:
                 REGISTRY.uninstall(key)
+
+    def test_dflash2_pairtree_export_adds_candidate_logits(self):
+        """--dflash2-pairtree appends [owners, steps, K + 1] unary logits and logsumexp."""
+        target, original = models()
+        config = replace(
+            original.config,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+        )
+        draft = (
+            DFlashDraftModel(config, max_context_length=64).to(torch.bfloat16).eval()
+        )
+        serial_target, _ = models()
+        programs, _, _ = prepare_cuda_packed_draft(
+            target,
+            target.config,
+            copy.deepcopy(draft),
+            max_step_tokens=16,
+            max_cells=64,
+            max_owners=2,
+            pairtree=True,
+        )
+        serial, _, _ = prepare_cuda_packed_draft(
+            serial_target,
+            serial_target.config,
+            draft,
+            max_step_tokens=16,
+            max_cells=64,
+            max_owners=2,
+        )
+        key = "packed-dflash2-pairtree"
+        inputs = (
+            torch.zeros(2, 4, dtype=torch.long),
+            torch.empty(1, 0, 64, dtype=torch.bfloat16),
+            torch.arange(4).repeat(2),
+            torch.arange(8),
+            torch.arange(3),
+        )
+        outputs = []
+        for program in (programs, serial):
+            REGISTRY.install(key, PackedOracleCache([0, 0], 4))
+            try:
+                with torch.no_grad(), REGISTRY.active(key):
+                    outputs.append(program["draft_forward"].module()(*inputs))
+            finally:
+                REGISTRY.uninstall(key)
+        (ids, scores, extras), (serial_ids, serial_scores) = outputs
+        torch.testing.assert_close(ids, serial_ids)
+        torch.testing.assert_close(scores, serial_scores)
+        self.assertEqual(extras.shape, (2, 3, 5))
+        self.assertEqual(extras.dtype, torch.float32)
+        # The candidates hold part of the full-vocabulary mass.
+        retained = extras[..., :4].logsumexp(-1) - extras[..., 4]
+        self.assertTrue(bool((retained <= 1e-5).all()))
+        self.assertTrue(bool((retained > -20).all()))
+
+    def test_dflash2_pairtree_export_needs_a_dflash2_cuda_draft(self):
+        target, draft = models()
+        with self.assertRaisesRegex(ValueError, "selector"):
+            prepare_cuda_packed_draft(
+                target,
+                target.config,
+                draft,
+                max_step_tokens=16,
+                max_cells=64,
+                max_owners=2,
+                pairtree=True,
+            )
+        with self.assertRaisesRegex(ValueError, "--dflash2-pairtree"):
+            export_dflash("unused", backend="mlx", pairtree=True)
 
     def test_taps_keep_every_row_and_selected_logits_match(self):
         target, _ = models()

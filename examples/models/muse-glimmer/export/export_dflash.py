@@ -210,6 +210,7 @@ def export_dflash(
     forward_sizes=None,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    pairtree: bool = False,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -221,6 +222,10 @@ def export_dflash(
     mmproj loader and vision export contract to add ``vision_encoder``.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
+    if pairtree and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError(
+            "--dflash2-pairtree requires --backend cuda --use-offgraph-kv-cache"
+        )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
@@ -325,6 +330,7 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            dflash_pairtree=pairtree,
         )
         return
 
@@ -381,12 +387,15 @@ def prepare_cuda_packed_draft(
     max_owners: int,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    pairtree: bool = False,
 ):
     """Trace the packed draft and publish its independent cache geometry.
 
     On the sequence layout the draft keeps one private history per resident
     session. Sliding layers use a symmetric per-query window; flat layers see
-    all of the context and draft block.
+    all of the context and draft block. ``pairtree`` adds the DFlash2
+    candidates' unary logits and logsumexp, which PairTree DFlash2 reads, as a
+    third draft output.
     """
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         batched_sequence_manifest,
@@ -445,7 +454,7 @@ def prepare_cuda_packed_draft(
         else cell_manifest(single_manifest, max_cells)
     )
     combined = DFlashPackedExportModel(
-        target_model, draft_model, dflash2_top_candidates
+        target_model, draft_model, dflash2_top_candidates, pairtree
     )
     owners = (
         Dim.STATIC if max_owners == 1 else Dim("draft_owners", min=1, max=max_owners)
@@ -1253,6 +1262,14 @@ def main() -> None:
 
     add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    parser.add_argument(
+        "--dflash2-pairtree",
+        action="store_true",
+        help="Also return the DFlash2 candidates' unary logits and logsumexp "
+        "from draft_forward, for PairTree DFlash2 (--dflash_tree_budget). A tree "
+        "of B nodes per session needs a static forward of at least "
+        "owners * (B + 1) tokens in --forward-sizes.",
+    )
     args = parser.parse_args()
     logging.basicConfig()
     logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
@@ -1291,6 +1308,7 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        pairtree=args.dflash2_pairtree,
     )
 
 

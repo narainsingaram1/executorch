@@ -17,6 +17,11 @@
 DEFINE_string(pte, "", "Muse Glimmer off-graph program");
 DEFINE_bool(dflash, false, "Enable DFlash with an off-graph DFlash program");
 DEFINE_int32(dflash_n_draft, 0, "DFlash proposals; zero uses exported maximum");
+DEFINE_int32(
+    dflash_tree_budget,
+    0,
+    "PairTree DFlash2 (CUDA, greedy sessions) nodes per session and round; "
+    "zero runs Serial DFlash2");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -133,6 +138,7 @@ create_muse_glimmer_batching_runtime() {
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
+  backend.dflash_tree_budget = FLAGS_dflash_tree_budget;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

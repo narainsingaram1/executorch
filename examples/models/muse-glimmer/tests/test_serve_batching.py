@@ -185,6 +185,36 @@ def test_cuda_launcher_forwards_dflash(arguments, tmp_path):
         "true",
         "15",
     )
+    assert "--dflash_tree_budget" not in flags
+
+
+def test_cuda_launcher_forwards_pairtree_budget(arguments, tmp_path):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "cuda", "--data-path", str(data), "--dflash"]
+        + ["--dflash-tree-budget", "63"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--dflash_tree_budget"] == "63"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--dflash-tree-budget", "8"],
+        ["--dflash", "--dflash-tree-budget", "8"],
+        ["--backend", "cuda", "--dflash", "--dflash-tree-budget", "-1"],
+        ["--backend", "cuda", "--dflash", "--dflash-tree-budget", "256"],
+    ],
+)
+def test_launcher_rejects_invalid_pairtree_budget(arguments, tmp_path, options):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--data-path", str(data)] + options)
+    assert error.value.code == 2
 
 
 def test_cuda_launcher_requires_the_weights_file(arguments):
