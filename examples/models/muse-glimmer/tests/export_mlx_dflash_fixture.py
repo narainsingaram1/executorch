@@ -146,7 +146,7 @@ def write_draft_reference(directory, target, draft, config, draft_config):
     )
 
 
-def export_quantized_fixture(directory: Path):
+def export_quantized_fixture(directory: Path, pairtree: bool = False):
     torch.manual_seed(73)
     checkpoint = directory / "draft.gguf"
     write_dflash_gguf(checkpoint)
@@ -235,6 +235,7 @@ def export_quantized_fixture(directory: Path):
             torch.float16,
             4,
             use_offgraph_kv_cache=True,
+            pairtree=pairtree,
         )
 
 
@@ -288,6 +289,7 @@ def export_fixture(
     owner_sensitive: bool = False,
     block_size: int = 4,
     routing_sensitive: bool = False,
+    pairtree: bool = False,
 ):
     torch.manual_seed(73)
     config = MuseGlimmerConfig(
@@ -366,6 +368,7 @@ def export_fixture(
             torch.float16,
             4,
             use_offgraph_kv_cache=True,
+            pairtree=pairtree,
         )
 
 
@@ -387,3 +390,7 @@ if __name__ == "__main__":
     )
 
     export_quantized_fixture(args.output / "quantized")
+    # PairTree DFlash2 exports also return the candidates' unary logits.
+    export_fixture(args.output / "reject_-1_pairtree", -1, pairtree=True)
+    export_fixture(args.output / "random_pairtree", -1, controlled=False, pairtree=True)
+    export_quantized_fixture(args.output / "quantized_pairtree", pairtree=True)

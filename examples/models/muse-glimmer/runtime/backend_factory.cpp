@@ -21,10 +21,9 @@ namespace executorch::extension::llm {
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config) {
   ET_CHECK_OR_RETURN_ERROR(
-      config.dflash_tree_budget == 0 ||
-          (config.backend == "cuda" && config.use_dflash),
+      config.dflash_tree_budget == 0 || config.use_dflash,
       InvalidArgument,
-      "Muse Glimmer: PairTree DFlash2 (dflash_tree_budget) requires CUDA DFlash");
+      "Muse Glimmer: PairTree DFlash2 (dflash_tree_budget) requires DFlash");
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);

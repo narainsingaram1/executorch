@@ -332,6 +332,10 @@ one target forward. It needs a DFlash2 export with `--dflash2-pairtree`, and a
 static forward size of at least `--max-draft-owners` x (B + 1) for every
 session of a full round to get B nodes; sampled sessions keep Serial DFlash2.
 See [PairTree DFlash2](BATCHING_SERVING.md#pairtree-dflash2-on-cuda).
+The MLX worker takes the same option with a `--backend mlx --dflash2-pairtree`
+export; see [PairTree DFlash2 on MLX](BATCHING_SERVING.md#pairtree-dflash2-on-mlx).
+Pick B from the target's verify cost: B = 15 on an Apple M5 Max (MLX), B = 31 on
+an RTX 5090 (CUDA).
 
 Choose concurrency and prefix-cache limits to fit available memory. Prefix
 snapshots are disabled by default; omit `--prefix-cache-entries` to disable them.

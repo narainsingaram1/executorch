@@ -69,7 +69,7 @@ def _parse_args(argv=None):
         "--dflash-tree-budget",
         type=int,
         default=0,
-        help="PairTree DFlash2 nodes per greedy session and round (CUDA, needs a "
+        help="PairTree DFlash2 nodes per greedy session and round (needs a "
         "--dflash2-pairtree export); 0 runs Serial DFlash2.",
     )
     parser.add_argument("--model-id", default="muse_glimmer")
@@ -149,8 +149,8 @@ def _parse_args(argv=None):
         parser.error("--dflash-n-draft requires --dflash")
     if not 0 <= args.dflash_tree_budget < _MAX_TREE_ROWS:
         parser.error(f"--dflash-tree-budget must be in [0, {_MAX_TREE_ROWS - 1}]")
-    if args.dflash_tree_budget and not (args.dflash and args.backend == "cuda"):
-        parser.error("--dflash-tree-budget requires --dflash and --backend cuda")
+    if args.dflash_tree_budget and not args.dflash:
+        parser.error("--dflash-tree-budget requires --dflash")
     if not 4 <= args.max_vision_patches <= _INT32_MAX:
         parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
     if args.max_context <= 1:

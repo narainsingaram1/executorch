@@ -1261,6 +1261,291 @@ TEST_P(MLXBatchedCacheTest, RetainedBoundaryAndOlderSnapshot) {
   EXPECT_TRUE(batch_->seq_rm(*snapshot));
 }
 
+// Token-tree steps: every token computes what the plain chain of its
+// root-to-token path computes, on every layer, and retain_tree keeps exactly
+// that path for the following steps.
+class MLXTreeStepTest : public MLXBatchedCacheTest {
+ protected:
+  array rows(const array& t, const std::vector<int>& index) {
+    std::vector<array> parts;
+    for (int i : index) {
+      parts.push_back(span(t, i, 1));
+    }
+    return ::mlx::core::concatenate(parts, 2);
+  }
+
+  // One forward over every layer, each with its own Q/K/V.
+  std::vector<array> forward(
+      MLXCache& c,
+      const std::vector<int32_t>& positions,
+      const std::vector<array>& q,
+      const std::vector<array>& k,
+      const std::vector<array>& v) {
+    std::vector<array> out;
+    for (size_t l = 0; l < q.size(); ++l) {
+      out.push_back(c.attend(
+          static_cast<int>(l), positions, q[l], k[l], v[l], kScale, s));
+    }
+    return out;
+  }
+
+  std::vector<array> pick(
+      const std::vector<array>& t,
+      const std::vector<int>& index) {
+    std::vector<array> out;
+    for (const auto& x : t) {
+      out.push_back(rows(x, index));
+    }
+    return out;
+  }
+
+  std::vector<array> layers_randn(int layers, int T) {
+    std::vector<array> out;
+    for (int l = 0; l < layers; ++l) {
+      out.push_back(randn(T));
+    }
+    return out;
+  }
+
+  // Two rounds of one tree per owner; history_a is long enough to wrap rings.
+  void check_tree_matches_paths(const CacheArgs& args, int history_a) {
+    ASSERT_NO_FATAL_FAILURE(create_cache(args));
+    const int L = static_cast<int>(args.geometry.layers.size());
+    const int32_t a = *batch_->seq_new();
+    const int32_t b = *batch_->seq_new();
+    const std::vector<int32_t> owners{a, b};
+    // Each owner's committed tokens, as indices into `tokens`, in order.
+    struct Token {
+      std::vector<array> q, k, v;
+    };
+    std::vector<std::vector<Token>> committed(2);
+    auto token = [&](const std::vector<array>& q,
+                     const std::vector<array>& k,
+                     const std::vector<array>& v,
+                     int i) {
+      Token t;
+      for (int l = 0; l < L; ++l) {
+        t.q.push_back(span(q[l], i, 1));
+        t.k.push_back(span(k[l], i, 1));
+        t.v.push_back(span(v[l], i, 1));
+      }
+      return t;
+    };
+    const std::vector<int> history{history_a, 3};
+    for (int o = 0; o < 2; ++o) {
+      const int T = history[o];
+      auto q = layers_randn(L, T), k = layers_randn(L, T),
+           v = layers_randn(L, T);
+      std::vector<int32_t> positions(T);
+      std::iota(positions.begin(), positions.end(), 0);
+      for (int i = 0; i < T; ++i) {
+        committed[o].push_back(token(q, k, v, i));
+      }
+      ASSERT_TRUE(batch_->declare_step(std::vector<int32_t>(T, owners[o])));
+      forward(*attention_, positions, q, k, v);
+    }
+    // A solo cache holding `owner`'s committed tokens, then `extra`.
+    auto replay = [&](size_t owner, const std::vector<Token>& extra) {
+      auto solo =
+          std::make_unique<MLXSequenceCache>(args.geometry, args.config);
+      std::vector<Token> all = committed[owner];
+      all.insert(all.end(), extra.begin(), extra.end());
+      std::vector<array> out;
+      for (size_t i = 0; i < all.size(); ++i) {
+        out = forward(
+            *solo, {static_cast<int32_t>(i)}, all[i].q, all[i].k, all[i].v);
+      }
+      return out;
+    };
+    const std::vector<std::vector<int32_t>> local{
+        {-1, 0, 0, 1, 1, 2, 4}, {-1, 0, 1, 0}};
+    const std::vector<std::vector<int>> kept{{0, 2, 5}, {0, 3}};
+    for (int round = 0; round < 2; ++round) {
+      std::vector<int32_t> seq_ids, parents, positions;
+      std::vector<std::vector<int>> paths;
+      std::vector<int> bases;
+      for (size_t o = 0; o < owners.size(); ++o) {
+        const int base = static_cast<int>(seq_ids.size());
+        bases.push_back(base);
+        const int length = static_cast<int>(committed[o].size());
+        for (size_t i = 0; i < local[o].size(); ++i) {
+          const int32_t parent = local[o][i];
+          std::vector<int> path =
+              parent < 0 ? std::vector<int>{} : paths[base + parent];
+          path.push_back(base + static_cast<int>(i));
+          paths.push_back(path);
+          seq_ids.push_back(owners[o]);
+          parents.push_back(parent < 0 ? -1 : base + parent);
+          positions.push_back(length + static_cast<int>(path.size()) - 1);
+        }
+      }
+      const int T = static_cast<int>(seq_ids.size());
+      auto q = layers_randn(L, T), k = layers_randn(L, T),
+           v = layers_randn(L, T);
+      ASSERT_TRUE(batch_->declare_tree_step(seq_ids, parents));
+      const auto out = forward(*attention_, positions, q, k, v);
+      for (int i = 0; i < T; ++i) {
+        const size_t owner = seq_ids[i] == a ? 0 : 1;
+        std::vector<Token> chain;
+        for (int p : paths[i]) {
+          chain.push_back(token(q, k, v, p));
+        }
+        const auto want = replay(owner, chain);
+        for (int l = 0; l < L; ++l) {
+          EXPECT_TRUE(allclose(span(out[l], i, 1), want[l], 1e-2f))
+              << "round " << round << " token " << i << " layer " << l;
+        }
+      }
+      // A kept set that is not one root-to-node path per owner is refused,
+      // leaving the tree for a valid resolution.
+      EXPECT_FALSE(batch_->retain_tree({0, 1, 2}));
+      EXPECT_FALSE(batch_->retain_tree({1}));
+      std::vector<int32_t> keep;
+      for (size_t o = 0; o < 2; ++o) {
+        for (int i : kept[o]) {
+          keep.push_back(bases[o] + i);
+          committed[o].push_back(token(q, k, v, bases[o] + i));
+        }
+      }
+      ASSERT_TRUE(batch_->retain_tree(keep));
+      EXPECT_FALSE(batch_->retain_tree(keep));
+      for (size_t o = 0; o < 2; ++o) {
+        EXPECT_EQ(
+            batch_->pos(owners[o]), static_cast<int>(committed[o].size()));
+      }
+    }
+    // An ordinary decode step continues each kept path.
+    auto q = layers_randn(L, 2), k = layers_randn(L, 2), v = layers_randn(L, 2);
+    ASSERT_TRUE(batch_->declare_step({a, b}));
+    const auto next =
+        forward(*attention_, {batch_->pos(a), batch_->pos(b)}, q, k, v);
+    for (size_t o = 0; o < 2; ++o) {
+      const auto want = replay(o, {token(q, k, v, static_cast<int>(o))});
+      for (int l = 0; l < L; ++l) {
+        EXPECT_TRUE(
+            allclose(span(next[l], static_cast<int>(o), 1), want[l], 1e-2f))
+            << "owner " << o << " layer " << l;
+      }
+    }
+  }
+};
+
+TEST_P(MLXTreeStepTest, FullHistoryTreeMatchesPaths) {
+  check_tree_matches_paths(flat_config(64, 1, H, D, kHalf), 5);
+}
+
+// A window of 3 hides history from deeper tree tokens, by tree position. Ten
+// history tokens and two rounds wrap the 14-slot ring and move kept tokens
+// across the wrap.
+TEST_P(MLXTreeStepTest, WindowedTreeMatchesPaths) {
+  check_tree_matches_paths(ring_config(64, 3, 12, H, D, kHalf), 10);
+}
+
+// Full and windowed layers in one forward share the step and its masks.
+TEST_P(MLXTreeStepTest, MixedLayersTreeMatchesPaths) {
+  auto args = flat_config(64, 3, H, D, kHalf);
+  args.geometry.layers[1].policy = {cache::LayerPolicy::Kind::Ring, 3};
+  args.config.max_write = 12;
+  check_tree_matches_paths(args, 10);
+}
+
+// Another verb settles an unretained tree: each tree keeps its root and the
+// single path below it, so the next step never attends a sibling.
+TEST_P(MLXTreeStepTest, ImplicitResolutionDropsBranches) {
+  const auto args = flat_config(64, 1, H, D, kHalf);
+  ASSERT_NO_FATAL_FAILURE(create_cache(args));
+  const int32_t a = *batch_->seq_new();
+  const int32_t b = *batch_->seq_new();
+  array hq = randn(6), hk = randn(6), hv = randn(6);
+  step({a, a, a, b, b, b}, {0, 1, 2, 0, 1, 2}, hq, hk, hv);
+  // a: root with two siblings. b: root -> child -> two grandchildren.
+  array q = randn(7), k = randn(7), v = randn(7);
+  ASSERT_TRUE(batch_->declare_tree_step(
+      {a, a, a, b, b, b, b}, {-1, 0, 0, -1, 3, 4, 4}));
+  attention_->attend(0, {3, 4, 4, 3, 4, 5, 5}, q, k, v, kScale, s);
+  // A pending tree counts up to its deepest node.
+  EXPECT_EQ(batch_->pos(a), 5);
+  EXPECT_EQ(batch_->pos(b), 6);
+  array q1 = randn(2), k1 = randn(2), v1 = randn(2);
+  ASSERT_TRUE(batch_->declare_step({a, b}));
+  EXPECT_EQ(batch_->pos(a), 4);
+  EXPECT_EQ(batch_->pos(b), 5);
+  EXPECT_FALSE(batch_->retain_tree({0}));
+  array next = attention_->attend(0, {4, 5}, q1, k1, v1, kScale, s);
+  const std::vector<std::vector<int>> kept{{0}, {3, 4}};
+  for (int o = 0; o < 2; ++o) {
+    auto solo = make_cache<MLXSequenceCache>(args);
+    alone(
+        solo,
+        {0, 1, 2},
+        span(hq, 3 * o, 3),
+        span(hk, 3 * o, 3),
+        span(hv, 3 * o, 3));
+    std::vector<int32_t> p(kept[o].size());
+    std::iota(p.begin(), p.end(), 3);
+    alone(solo, p, rows(q, kept[o]), rows(k, kept[o]), rows(v, kept[o]));
+    const int at = 3 + static_cast<int>(kept[o].size());
+    EXPECT_TRUE(allclose(
+        span(next, o, 1),
+        alone(solo, {at}, span(q1, o, 1), span(k1, o, 1), span(v1, o, 1)),
+        1e-2f))
+        << "owner " << o;
+  }
+  // Retaining no node of a tree drops all of it.
+  ASSERT_TRUE(batch_->declare_tree_step({a, a, b}, {-1, 0, -1}));
+  attention_->attend(0, {5, 6, 6}, randn(3), randn(3), randn(3), kScale, s);
+  ASSERT_TRUE(batch_->retain_tree({2}));
+  EXPECT_EQ(batch_->pos(a), 5);
+  EXPECT_EQ(batch_->pos(b), 7);
+}
+
+TEST_P(MLXTreeStepTest, MalformedTreesAreRefused) {
+  ASSERT_NO_FATAL_FAILURE(create_cache(flat_config(64, 1, H, D, kHalf)));
+  const int32_t a = *batch_->seq_new();
+  const int32_t b = *batch_->seq_new();
+  EXPECT_FALSE(batch_->retain_tree({}));
+  EXPECT_FALSE(batch_->declare_tree_step({a, a}, {-1, 1}));
+  EXPECT_FALSE(batch_->declare_tree_step({a, b}, {-1, 0}));
+  EXPECT_FALSE(batch_->declare_tree_step({a, a}, {-1}));
+  if (GetParam() != cache::kind::kBatchedCell) {
+    // Per-sequence caches take one tree per sequence, rooted at its first
+    // token; the cell cache also takes forests.
+    EXPECT_FALSE(batch_->declare_tree_step({a, a}, {-1, -1}));
+    EXPECT_FALSE(batch_->declare_tree_step({a, b, a}, {-1, -1, 0}));
+  }
+  // An ordinary step resolves no tree.
+  step({a}, {0}, randn(1), randn(1), randn(1));
+  EXPECT_FALSE(batch_->retain_tree({0}));
+  // Repeated keep indices are refused and leave the tree pending.
+  ASSERT_TRUE(batch_->declare_tree_step({a, a, a}, {-1, 0, 0}));
+  attention_->attend(0, {1, 2, 2}, randn(3), randn(3), randn(3), kScale, s);
+  EXPECT_FALSE(batch_->retain_tree({0, 0}));
+  EXPECT_FALSE(batch_->retain_tree({0, 2, 2}));
+  EXPECT_EQ(batch_->pos(a), 3);
+  ASSERT_TRUE(batch_->retain_tree({0, 2}));
+  EXPECT_EQ(batch_->pos(a), 3);
+  // Discarding a whole tree returns the sequence to its anchor.
+  ASSERT_TRUE(batch_->declare_tree_step({a, a, a}, {-1, 0, 0}));
+  attention_->attend(0, {3, 4, 4}, randn(3), randn(3), randn(3), kScale, s);
+  ASSERT_TRUE(batch_->retain_tree({}));
+  EXPECT_EQ(batch_->pos(a), 3);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CacheKinds,
+    MLXTreeStepTest,
+    ::testing::Values(
+        cache::kind::kBatched,
+        cache::kind::kBatchedSequence,
+        cache::kind::kBatchedCell),
+    [](const ::testing::TestParamInfo<std::string>& info) {
+      if (info.param == cache::kind::kBatchedCell) {
+        return "BatchedCell";
+      }
+      return info.param == cache::kind::kBatched ? "Batched"
+                                                 : "BatchedSequence";
+    });
+
 INSTANTIATE_TEST_SUITE_P(
     CacheKinds,
     MLXBatchedCacheTest,

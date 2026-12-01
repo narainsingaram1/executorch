@@ -36,7 +36,11 @@ Input-sensitive continuations check shared-payload slices against target-only de
 A vendored stateless official reference separately checks DFlash2 model semantics,
 including sliding-window boundaries. Native sampling checks target-only,
 original DFlash, and DFlash2 at temperature 0.8 with top-k/top-p filtering;
-a separate temperature control detects ignored settings. The MLX CI job runs
+a separate temperature control detects ignored settings. Fixtures exported with
+the PairTree DFlash2 outputs check tree verification at budgets 1 to 31 against
+target-only greedy decoding, the one-node acceptance bound, multi-node
+acceptance, greedy trees beside a sampled session, and the Serial DFlash2
+fallback for sampled sessions. The MLX CI job runs
 these fixtures; backend cache and primitive suites cover window semantics and TF32.
 
 ## CUDA off-graph batching

@@ -24,8 +24,8 @@ struct MuseGlimmerBackendConfig {
   batching::Token bos_id = 200000;
   bool use_dflash = false;
   int dflash_n_draft = 0; // zero uses the exported maximum minus one
-  // PairTree DFlash2 node budget per session and round (CUDA); zero runs
-  // Serial DFlash2.
+  // PairTree DFlash2 node budget per session and round; zero runs Serial
+  // DFlash2.
   int dflash_tree_budget = 0;
 };
 

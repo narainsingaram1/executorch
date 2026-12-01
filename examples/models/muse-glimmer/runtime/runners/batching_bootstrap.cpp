@@ -20,7 +20,7 @@ DEFINE_int32(dflash_n_draft, 0, "DFlash proposals; zero uses exported maximum");
 DEFINE_int32(
     dflash_tree_budget,
     0,
-    "PairTree DFlash2 (CUDA, greedy sessions) nodes per session and round; "
+    "PairTree DFlash2 (greedy sessions) nodes per session and round; "
     "zero runs Serial DFlash2");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");

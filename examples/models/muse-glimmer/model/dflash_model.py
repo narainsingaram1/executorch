@@ -602,13 +602,21 @@ class MuseGlimmerWithDFlash(nn.Module):
     """
 
     def __init__(
-        self, target: nn.Module, draft: nn.Module, target_config, draft_config
+        self,
+        target: nn.Module,
+        draft: nn.Module,
+        target_config,
+        draft_config,
+        pairtree: bool = False,
     ):
         super().__init__()
+        if pairtree and draft.candidate_selector is None:
+            raise ValueError("PairTree DFlash2 requires a DFlash2 (selector) draft")
         self.target = target
         self.draft = draft
         self.target_config = target_config
         self.draft_config = draft_config
+        self.pairtree = pairtree
 
     def embed_text(self, tokens: torch.Tensor) -> torch.Tensor:
         """Embed target tokens using the backend-transformed target contract."""
@@ -660,7 +668,14 @@ class MuseGlimmerWithDFlash(nn.Module):
             input_pos,
             *(() if valid_ctx_len is None else (valid_ctx_len,)),
         )
-        return _draft_output(self.target.lm_head, draft, h, draft_tokens, proposal_rows)
+        return _draft_output(
+            self.target.lm_head,
+            draft,
+            h,
+            draft_tokens,
+            proposal_rows,
+            pairtree=self.pairtree,
+        )
 
     def draft_forward_packed(
         self,
@@ -681,6 +696,7 @@ class MuseGlimmerWithDFlash(nn.Module):
             positions,
             kv_order,
             proposal_rows,
+            pairtree=self.pairtree,
         )
 
     def draft_prefill(

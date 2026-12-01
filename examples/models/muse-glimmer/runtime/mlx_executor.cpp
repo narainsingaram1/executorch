@@ -67,6 +67,10 @@ struct MuseGlimmerMLXExecutor::DFlash {
   cache::BatchControl* ctl = nullptr;
   int block = 0, mask = 0, hidden = 0, context = 0, max_owners = 0;
   int verify_block = 0, selector_top_k = 0;
+  // A PairTree export also returns the candidates' unary logits and logsumexp.
+  bool unary = false;
+  int tree_budget = 0, tree_rows = 0, tree_owners = 0;
+  bool logged_sampled_fallback = false;
   size_t row_bytes() const {
     return static_cast<size_t>(hidden) * runtime::elementSize(activation_dtype);
   }
@@ -100,8 +104,9 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         config.image_limits.max_encoded_bytes == 0 ||
         config.image_limits.max_image_pixels <= 0 ||
         config.image_limits.max_image_dimension <= 0 ||
-        config.dflash_n_draft < 0 ||
-        (config.dflash_n_draft != 0 && !config.use_dflash)) {
+        config.dflash_n_draft < 0 || config.dflash_tree_budget < 0 ||
+        ((config.dflash_n_draft != 0 || config.dflash_tree_budget != 0) &&
+         !config.use_dflash)) {
       return Error::InvalidArgument;
     }
     std::vector<std::string> data_files;
@@ -272,10 +277,12 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
           detail::read_int_tensor_method(*module, "get_draft_windows"));
       ET_ASSIGN_OR_RETURN(dm, module->method_meta("draft_forward"));
       ET_CHECK_OK_OR_RETURN_ERROR(check_mlx_backends(dm));
+      const bool unary = top_k && dm.num_outputs() == 3;
       if (dm.num_inputs() != (top_k ? 5 : 4) ||
-          dm.num_outputs() != (top_k ? 2 : 1) || block > context || !mask ||
-          *mask < 0 || *mask >= vocab || taps > geometry.layers.size() ||
-          nc != heads.size() || nc != dims.size() || nc != windows.size()) {
+          dm.num_outputs() != (top_k ? 2 + unary : 1) || block > context ||
+          !mask || *mask < 0 || *mask >= vocab ||
+          taps > geometry.layers.size() || nc != heads.size() ||
+          nc != dims.size() || nc != windows.size()) {
         return Error::InvalidProgram;
       }
       ET_ASSIGN_OR_RETURN(dt, dm.input_tensor_meta(0));
@@ -314,8 +321,34 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
                 {owners, max_block - 1, top_k, top_k})) {
           return Error::InvalidProgram;
         }
+        if (unary) {
+          ET_ASSIGN_OR_RETURN(unary_meta, dm.output_tensor_meta(2));
+          if (!tensor_abi(
+                  unary_meta,
+                  aten::ScalarType::Float,
+                  {owners, max_block - 1, top_k + 1})) {
+            return Error::InvalidProgram;
+          }
+        }
       } else if (!tensor_abi(dl, aten::ScalarType::Float, {1, q, vocab})) {
         return Error::InvalidProgram;
+      }
+      const int tree_rows =
+          static_cast<int>(std::min<int64_t>(pairtree::kMaxRows, width));
+      if (config.dflash_tree_budget && !unary) {
+        ET_LOG(
+            Error,
+            "PairTree DFlash2 needs a DFlash2 program exported with --dflash2-pairtree");
+        return Error::InvalidProgram;
+      }
+      if (config.dflash_tree_budget + 1 > tree_rows) {
+        ET_LOG(
+            Error,
+            "PairTree DFlash2 budget %d needs a %d-token target forward; the program takes %d",
+            config.dflash_tree_budget,
+            config.dflash_tree_budget + 1,
+            tree_rows);
+        return Error::InvalidArgument;
       }
       cache::CacheGeometry dg;
       dg.dflash_block_size = static_cast<int>(block);
@@ -348,6 +381,11 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
       dflash->block = static_cast<int>(block);
       dflash->verify_block = static_cast<int>(verify_block);
       dflash->selector_top_k = static_cast<int>(top_k);
+      dflash->unary = unary;
+      dflash->tree_budget = config.dflash_tree_budget;
+      dflash->tree_rows = tree_rows;
+      dflash->tree_owners =
+          static_cast<int>(std::min<int64_t>(owners, tree_rows / 2));
       dflash->mask = static_cast<int>(*mask);
       dflash->hidden = static_cast<int>(h);
       dflash->context = static_cast<int>(c);
@@ -370,6 +408,10 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
     auto* ctl = cache ? cache->as<cache::BatchControl>() : nullptr;
     if (!ctl) {
       return Error::InvalidType;
+    }
+    if (config.dflash_tree_budget && !ctl->supports_tree_steps()) {
+      ET_LOG(Error, "PairTree DFlash2 needs a target cache with tree steps");
+      return Error::InvalidProgram;
     }
     const auto seq_limit = ctl->max_seqs();
     if (ctl->capacity() < cache_config.capacity ||
@@ -448,6 +490,13 @@ bool MuseGlimmerMLXExecutor::initialize() {
           dflash_->selector_top_k ? "DFlash2" : "DFlash",
           dflash_->block,
           dflash_->verify_block - 1);
+      if (dflash_->tree_budget) {
+        ET_LOG(
+            Info,
+            "PairTree DFlash2: up to %d nodes per session, %d verify rows per round",
+            dflash_->tree_budget,
+            dflash_->tree_rows);
+      }
     }
     return true;
 #if ET_HAS_EXCEPTIONS
@@ -739,8 +788,10 @@ bool MuseGlimmerMLXExecutor::draft(
     const std::vector<batching::SessionId>& owners,
     const std::vector<batching::Token>& anchors,
     int context_limit,
-    batching::BatchInput* verification) {
+    batching::BatchInput* verification,
+    TreeRound* tree) {
   const int b = dflash_->block;
+  const bool round = verification || tree;
   if (owners.empty() || owners.size() != anchors.size() ||
       owners.size() > static_cast<size_t>(dflash_->max_owners) ||
       context_limit < 0 || context_limit > dflash_->context) {
@@ -757,7 +808,7 @@ bool MuseGlimmerMLXExecutor::draft(
     const int count = std::min<size_t>(
         context_limit, state.hidden.size() / dflash_->row_bytes());
     if (start < 0 || start > spec_->max_context_length - b - count ||
-        (verification && count * dflash_->row_bytes() != state.hidden.size())) {
+        (round && count * dflash_->row_bytes() != state.hidden.size())) {
       return false;
     }
     tokens[i * b] = anchors[i];
@@ -795,7 +846,7 @@ bool MuseGlimmerMLXExecutor::draft(
   }
   const int k = dflash_->selector_top_k;
   const int v = dflash_->verify_block;
-  const int proposals = verification ? v - 1 : 1;
+  const int proposals = round ? v - 1 : 1;
   std::vector<runtime::EValue> inputs{
       *token_tensor, *hidden_tensor, *position_tensor, *order_tensor};
   TensorPtr proposal_tensor;
@@ -806,7 +857,7 @@ bool MuseGlimmerMLXExecutor::draft(
     inputs.emplace_back(*proposal_tensor);
   }
   auto result = module_->execute("draft_forward", inputs);
-  if (!result.ok() || result->size() != (k ? 2 : 1) ||
+  if (!result.ok() || result->size() != (k ? 2 + dflash_->unary : 1) ||
       !result->at(0).isTensor()) {
     return false;
   }
@@ -830,6 +881,36 @@ bool MuseGlimmerMLXExecutor::draft(
     }
     candidate_ids = logits.const_data_ptr<int64_t>();
     candidate_scores = scores.const_data_ptr<float>();
+    if (tree) {
+      if (!result->at(2).isTensor()) {
+        return false;
+      }
+      const auto unary = result->at(2).toTensor();
+      if (unary.dim() != 3 || unary.size(0) != owners.size() ||
+          unary.size(1) != proposals || unary.size(2) != k + 1 ||
+          unary.scalar_type() != aten::ScalarType::Float ||
+          !dense_tensor(unary)) {
+        return false;
+      }
+      tree->trees.clear();
+      for (size_t i = 0; i < owners.size(); ++i) {
+        const size_t row = i * proposals;
+        auto nodes = pairtree::build(
+            {candidate_ids + row * k,
+             candidate_scores + row * k * k,
+             unary.const_data_ptr<float>() + row * (k + 1),
+             proposals,
+             k},
+            tree->budgets[i]);
+        if (!nodes || nodes->empty()) {
+          // Serial DFlash2 verifies this round, and reports a non-finite
+          // score on its own path as it always does.
+          tree->trees.clear();
+          break;
+        }
+        tree->trees.push_back(std::move(*nodes));
+      }
+    }
   } else if (
       logits.dim() != 3 || logits.size(0) != 1 || logits.size(1) != q ||
       logits.size(2) != spec_->vocab_size ||
@@ -896,6 +977,19 @@ bool MuseGlimmerMLXExecutor::speculate(
     const batching::BatchInput& batch,
     batching::BatchOutput& out,
     bool input_anchors) {
+  // PairTree verifies greedy sessions only. They draft first, in rounds of
+  // their own, and sampled sessions after them, so a batch interleaving the
+  // two still forms full rounds.
+  return (dflash_->tree_budget == 0 ||
+          speculate_rounds(batch, out, input_anchors, true)) &&
+      speculate_rounds(batch, out, input_anchors, false);
+}
+
+bool MuseGlimmerMLXExecutor::speculate_rounds(
+    const batching::BatchInput& batch,
+    batching::BatchOutput& out,
+    bool input_anchors,
+    bool trees) {
   const int b = dflash_->verify_block;
   size_t cursor = 0;
   while (cursor < batch.inputs.size()) {
@@ -909,7 +1003,9 @@ bool MuseGlimmerMLXExecutor::speculate(
       const int end = input.position + input.offset + input.size -
           static_cast<int>(input_anchors);
       if (!out.outputs[cursor] || end != ctl_->pos(state.seq_id) ||
-          end > spec_->max_context_length - dflash_->block) {
+          end > spec_->max_context_length - dflash_->block ||
+          (dflash_->tree_budget > 0 &&
+           (state.sampling->temperature == 0) != trees)) {
         ++cursor;
         continue;
       }
@@ -918,7 +1014,9 @@ bool MuseGlimmerMLXExecutor::speculate(
       }
       const size_t count = state.hidden.size() / dflash_->row_bytes();
       if (owners.size() == static_cast<size_t>(dflash_->max_owners) ||
-          context + count > static_cast<size_t>(dflash_->context)) {
+          context + count > static_cast<size_t>(dflash_->context) ||
+          (trees &&
+           owners.size() == static_cast<size_t>(dflash_->tree_owners))) {
         break;
       }
       context += count;
@@ -932,9 +1030,38 @@ bool MuseGlimmerMLXExecutor::speculate(
     if (owners.empty()) {
       continue;
     }
+    std::optional<TreeRound> tree;
+    if (trees) {
+      // Each owner's tree fits its share of one forward and its context.
+      tree.emplace();
+      for (const auto owner : owners) {
+        tree->budgets.push_back(pairtree::round_budget(
+            dflash_->tree_budget,
+            dflash_->tree_rows,
+            static_cast<int>(owners.size()),
+            spec_->max_context_length - ctl_->pos(sessions_.at(owner).seq_id) -
+                1));
+      }
+    } else if (dflash_->tree_budget > 0 && !dflash_->logged_sampled_fallback) {
+      ET_LOG(
+          Info,
+          "PairTree DFlash2 verifies greedy sessions only; sampled sessions run Serial DFlash2");
+      dflash_->logged_sampled_fallback = true;
+    }
     batching::BatchInput verification;
-    if (!draft(owners, anchors, dflash_->context, &verification)) {
+    if (!draft(
+            owners,
+            anchors,
+            dflash_->context,
+            &verification,
+            tree ? &*tree : nullptr)) {
       return false;
+    }
+    if (tree && !tree->trees.empty()) {
+      if (!speculate_tree(owners, anchors, indices, tree->trees, out)) {
+        return false;
+      }
+      continue;
     }
     batching::BatchOutput predictions;
     if (!execute_impl(verification, predictions, true)) {
@@ -965,6 +1092,126 @@ bool MuseGlimmerMLXExecutor::speculate(
         break;
       }
     }
+  }
+  return true;
+}
+
+bool MuseGlimmerMLXExecutor::speculate_tree(
+    const std::vector<batching::SessionId>& owners,
+    const std::vector<batching::Token>& anchors,
+    const std::vector<size_t>& indices,
+    const std::vector<std::vector<pairtree::Node>>& trees,
+    batching::BatchOutput& out) {
+  // Each owner's anchor roots its tree; node i sits at step row base + 1 + i.
+  const int owner_count = static_cast<int>(owners.size());
+  std::vector<int64_t> positions;
+  std::vector<int32_t> seq_ids, parents;
+  std::vector<batching::Input> inputs;
+  std::vector<int> bases, starts;
+  for (int i = 0; i < owner_count; ++i) {
+    const auto& state = sessions_.at(owners[i]);
+    const int start = ctl_->pos(state.seq_id);
+    const int base = static_cast<int>(positions.size());
+    bases.push_back(base);
+    starts.push_back(start);
+    auto tokens = std::make_shared<std::vector<batching::Token>>(1, anchors[i]);
+    positions.push_back(start);
+    parents.push_back(-1);
+    for (const auto& node : trees[i]) {
+      if (node.token < 0 || node.token >= spec_->vocab_size) {
+        return false;
+      }
+      tokens->push_back(static_cast<batching::Token>(node.token));
+      positions.push_back(start + node.depth);
+      parents.push_back(base + 1 + node.parent);
+    }
+    seq_ids.insert(seq_ids.end(), tokens->size(), state.seq_id);
+    inputs.push_back(
+        {owners[i],
+         false,
+         0,
+         tokens->size(),
+         batching::TokenInputPtr(std::move(tokens)),
+         start});
+  }
+  const auto n = static_cast<aten::SizesType>(positions.size());
+  auto embeddings = embeddings_->materialize(*module_, inputs);
+  if (!embeddings.ok() || !*embeddings ||
+      (*embeddings)->scalar_type() != spec_->activation_dtype ||
+      (*embeddings)->dim() != 3 || (*embeddings)->size(0) != 1 ||
+      (*embeddings)->size(1) != n ||
+      (*embeddings)->size(2) != spec_->hidden_dim ||
+      !dense_tensor(**embeddings)) {
+    return false;
+  }
+  std::vector<int64_t> selectors(n);
+  std::iota(selectors.begin(), selectors.end(), 0);
+  auto position_tensor = make_tensor_ptr({n}, std::move(positions));
+  auto selector_tensor = make_tensor_ptr({n}, std::move(selectors));
+  if (!ctl_->declare_tree_step(seq_ids, parents)) {
+    return false;
+  }
+  auto result = module_->execute(
+      kDecoder, {*embeddings, position_tensor, selector_tensor});
+  if (!result.ok() || result->size() != 2 || !result->at(0).isTensor() ||
+      !result->at(1).isTensor()) {
+    return false;
+  }
+  auto logits = result->at(0).toTensor();
+  const auto& hidden = result->at(1).toTensor();
+  if (logits.scalar_type() != aten::ScalarType::Float || logits.dim() != 3 ||
+      logits.size(0) != 1 || logits.size(1) != n ||
+      logits.size(2) != spec_->vocab_size || !dense_tensor(logits) ||
+      hidden.dim() != 3 || hidden.size(0) != 1 || hidden.size(1) != n ||
+      hidden.size(2) != dflash_->hidden ||
+      hidden.scalar_type() != spec_->activation_dtype ||
+      !dense_tensor(hidden)) {
+    return false;
+  }
+  std::vector<int32_t> keep;
+  std::vector<pairtree::Walk> walks;
+  for (int i = 0; i < owner_count; ++i) {
+    const auto& nodes = trees[i];
+    std::vector<int64_t> predictions;
+    for (int row = bases[i]; row <= bases[i] + static_cast<int>(nodes.size());
+         ++row) {
+      const int depth = row == bases[i] ? 0 : nodes[row - bases[i] - 1].depth;
+      const auto token =
+          sample_row(logits, row, owners[i], starts[i] + depth + 1);
+      if (!token) {
+        return false;
+      }
+      predictions.push_back(static_cast<int64_t>(*token));
+    }
+    walks.push_back(pairtree::walk(nodes, predictions));
+    keep.push_back(bases[i]);
+    for (const int node : walks.back().path) {
+      keep.push_back(bases[i] + 1 + node);
+    }
+  }
+  if (!ctl_->retain_tree(keep)) {
+    return false;
+  }
+  const auto* rows = static_cast<const uint8_t*>(hidden.const_data_ptr());
+  const size_t row_bytes = dflash_->row_bytes();
+  for (int i = 0, kept = 0; i < owner_count; ++i) {
+    const auto& walk = walks[i];
+    const int count = 1 + static_cast<int>(walk.path.size());
+    auto& state = sessions_.at(owners[i]);
+    if (ctl_->pos(state.seq_id) != starts[i] + count ||
+        dflash_->ctl->pos(state.draft_id) + state.hidden.size() / row_bytes !=
+            static_cast<size_t>(starts[i])) {
+      return false;
+    }
+    for (int j = 0; j < count; ++j, ++kept) {
+      const auto* row = rows + keep[kept] * row_bytes;
+      state.hidden.insert(state.hidden.end(), row, row + row_bytes);
+    }
+    auto& output = out.outputs[indices[i]]->tokens;
+    for (const int node : walk.path) {
+      output.push_back(static_cast<batching::Token>(trees[i][node].token));
+    }
+    output.push_back(static_cast<batching::Token>(walk.token));
   }
   return true;
 }

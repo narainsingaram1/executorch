@@ -148,6 +148,35 @@ back (`tree_fallback_cycles`, every session of such a round); for a tree,
 `proposed` counts its nodes and a bonus is an accepted path that ends at a
 leaf.
 
+### PairTree DFlash2 on MLX
+
+The MLX worker takes the same options: export with `--backend mlx
+--use-offgraph-kv-cache --dflash2-pairtree` and start the worker with
+`--dflash --dflash_tree_budget B`. The MLX target forward is dynamic, so no
+forward sizes are needed; a round's trees share at most 256 rows and the
+exported prefill width. Rounds, budgets, sampled sessions and refused candidate
+tables behave as on CUDA. The MLX executor keeps no `CudaDFlashStats`
+counterpart.
+
+The default MLX target cache keeps one history per session. A tree step stores
+its tokens after that history and attends with an explicit mask: each token
+sees its history, within a sliding layer's window counted from its own tree
+position, and its ancestors in the step. After the forward, the accepted path
+moves next to the history and the other branches are dropped. The cell layout
+(`batched-cell`) runs the shared cell-cache tree step.
+
+Choose B from the target's verify cost per row. Recommended budgets for the
+17 GB Muse Glimmer 30B target with the DFlash2 Q4_K_M draft:
+
+| backend | hardware | verify cost, 32 vs 16 rows | recommended B |
+|---|---|---|---|
+| MLX | Apple M5 Max | about 1.4x | 15 |
+| CUDA | RTX 5090 | about 1.0x | 31 |
+
+B = 15 verifies as many rows as Serial DFlash2's 15 proposals, so on the
+M5 Max its acceptance gain is not spent on a wider verify; B = 31 accepts more
+but its wider verify costs more than it gains there.
+
 ## Build
 
 On Apple Silicon, run the Make target from the ExecuTorch checkout:

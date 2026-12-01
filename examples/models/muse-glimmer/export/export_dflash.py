@@ -222,10 +222,8 @@ def export_dflash(
     mmproj loader and vision export contract to add ``vision_encoder``.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
-    if pairtree and not (backend == "cuda" and use_offgraph_kv_cache):
-        raise ValueError(
-            "--dflash2-pairtree requires --backend cuda --use-offgraph-kv-cache"
-        )
+    if pairtree and not use_offgraph_kv_cache:
+        raise ValueError("--dflash2-pairtree requires --use-offgraph-kv-cache")
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
@@ -347,6 +345,7 @@ def export_dflash(
         activation_dtype,
         max_vision_patches,
         **({"use_offgraph_kv_cache": True} if use_offgraph_kv_cache else {}),
+        **({"pairtree": True} if pairtree else {}),
     )
 
 
@@ -595,6 +594,7 @@ def _export_dflash_mlx(
     activation_dtype: torch.dtype,
     max_vision_patches: int,
     use_offgraph_kv_cache: bool = False,
+    pairtree: bool = False,
 ) -> None:
     """Export the MLX DFlash contract.
 
@@ -652,7 +652,7 @@ def _export_dflash_mlx(
     )
 
     combined = MuseGlimmerWithDFlash(
-        target_model, draft_model, target_config, draft_config
+        target_model, draft_model, target_config, draft_config, pairtree
     )
 
     # Normalize every floating param/buffer AND quantized-weight scale to the
@@ -1266,8 +1266,8 @@ def main() -> None:
         "--dflash2-pairtree",
         action="store_true",
         help="Also return the DFlash2 candidates' unary logits and logsumexp "
-        "from draft_forward, for PairTree DFlash2 (--dflash_tree_budget). A tree "
-        "of B nodes per session needs a static forward of at least "
+        "from draft_forward, for PairTree DFlash2 (--dflash_tree_budget). On "
+        "CUDA, a tree of B nodes per session needs a static forward of at least "
         "owners * (B + 1) tokens in --forward-sizes.",
     )
     args = parser.parse_args()

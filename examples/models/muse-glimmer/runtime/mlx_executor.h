@@ -8,6 +8,7 @@
 #pragma once
 
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
+#include <executorch/examples/models/muse-glimmer/runtime/dflash2_pairtree.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/module/module.h>
 
@@ -54,6 +55,12 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
     std::vector<uint8_t> hidden;
   };
   using Rewinds = std::vector<std::pair<batching::SessionId, int>>;
+  // One PairTree DFlash2 round: each owner's node budget, then its tree.
+  // No trees: the builder refused a table and the round runs Serial DFlash2.
+  struct TreeRound {
+    std::vector<int> budgets;
+    std::vector<std::vector<pairtree::Node>> trees;
+  };
 
   MuseGlimmerMLXExecutor(
       std::unique_ptr<Module> module,
@@ -73,11 +80,24 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
       int context_limit,
-      batching::BatchInput* verification);
+      batching::BatchInput* verification,
+      TreeRound* tree = nullptr);
+  bool speculate_tree(
+      const std::vector<batching::SessionId>& owners,
+      const std::vector<batching::Token>& anchors,
+      const std::vector<size_t>& indices,
+      const std::vector<std::vector<pairtree::Node>>& trees,
+      batching::BatchOutput& out);
   bool speculate(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
       bool input_anchors = false);
+  // One pass over the batch: its greedy sessions' tree rounds, or the rest.
+  bool speculate_rounds(
+      const batching::BatchInput& batch,
+      batching::BatchOutput& out,
+      bool input_anchors,
+      bool trees);
   bool execute_impl(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
